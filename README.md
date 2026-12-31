@@ -2,7 +2,7 @@
 
 基于 [ghorg](https://github.com/gabrie30/ghorg) v1.11.19 的 Windows 图形界面，用于把自建 GitLab 上的项目代码按组批量镜像备份到本地磁盘或 NAS。
 
-> 直接下载单文件 EXE：[Releases · v1.0.0](https://github.com/XCool-603/gitlab-code-backup/releases/tag/v1.0.0)（`GhorgBackup.exe`，约 58 MB，无需安装 .NET）
+> 直接下载单文件 EXE：[Releases](https://github.com/XCool-603/gitlab-code-backup/releases/latest)（`GhorgBackup.exe`，约 58 MB，无需安装 .NET）
 
 - 单文件 EXE：`publish\GhorgBackup.exe`（约 58 MB，自包含 .NET，无需安装运行时）
 - 内嵌 ghorg.exe：首次运行时自动释放到 `%LOCALAPPDATA%\GhorgBackup\tools\ghorg.exe`
