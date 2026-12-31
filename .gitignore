@@ -1,0 +1,12 @@
+﻿# build outputs
+bin/
+obj/
+publish/
+
+# IDE
+.vs/
+*.user
+*.suo
+
+# local
+*.log
