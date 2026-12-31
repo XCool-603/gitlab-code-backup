@@ -33,6 +33,7 @@ namespace GhorgBackup.Models
         public string Protocol { get; set; } = "https";
         public int Concurrency { get; set; } = 5;
         public bool BackupMode { get; set; } = true;
+        public bool ExportSource { get; set; } = true;
         public bool PreserveDir { get; set; } = true;
         public bool CloneWiki { get; set; } = true;
         public bool FetchLfs { get; set; } = true;

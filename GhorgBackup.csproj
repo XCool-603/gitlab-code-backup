@@ -21,7 +21,7 @@
     <DebugType>embedded</DebugType>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>GitLab 代码备份</Product>
     <AssemblyTitle>GitLab 代码备份</AssemblyTitle>
     <Company>GhorgBackup</Company>

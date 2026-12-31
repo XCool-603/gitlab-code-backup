@@ -64,6 +64,7 @@ namespace GhorgBackup
             cbInsecureTls = new AntdUI.Checkbox();
             cbDryRun = new AntdUI.Checkbox();
             cbNoDirSize = new AntdUI.Checkbox();
+            cbExportSource = new AntdUI.Checkbox();
             lblConcurrency = new AntdUI.Label();
             numConcurrency = new AntdUI.InputNumber();
             lblProtocol = new AntdUI.Label();
@@ -410,6 +411,7 @@ namespace GhorgBackup
             // 
             flowOptions.Align = AntdUI.TAlignFlow.LeftCenter;
             // FlowPanel 的布局顺序与 Controls 添加顺序相反，按倒序添加
+            flowOptions.Controls.Add(cbExportSource);
             flowOptions.Controls.Add(cbNoDirSize);
             flowOptions.Controls.Add(cbDryRun);
             flowOptions.Controls.Add(cbInsecureTls);
@@ -521,6 +523,15 @@ namespace GhorgBackup
             cbNoDirSize.Size = new System.Drawing.Size(210, 26);
             cbNoDirSize.TabIndex = 10;
             cbNoDirSize.Text = "跳过结尾大小统计（--no-dir-size）";
+            // 
+            // cbExportSource
+            // 
+            cbExportSource.Checked = true;
+            cbExportSource.Location = new System.Drawing.Point(0, 0);
+            cbExportSource.Name = "cbExportSource";
+            cbExportSource.Size = new System.Drawing.Size(320, 26);
+            cbExportSource.TabIndex = 11;
+            cbExportSource.Text = "同时导出源码副本（镜像备份后生成工作副本）";
             // 
             // lblConcurrency
             // 
@@ -934,6 +945,7 @@ namespace GhorgBackup
         private AntdUI.Checkbox cbInsecureTls;
         private AntdUI.Checkbox cbDryRun;
         private AntdUI.Checkbox cbNoDirSize;
+        private AntdUI.Checkbox cbExportSource;
         private AntdUI.Label lblConcurrency;
         private AntdUI.InputNumber numConcurrency;
         private AntdUI.Label lblProtocol;

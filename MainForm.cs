@@ -32,6 +32,7 @@ namespace GhorgBackup
         private int _newClones = -1;
         private int _pulled = -1;
         private int _commits = -1;
+        private string _phase = "";
         private const int MaxLogChars = 400000;
 
         public MainForm()
@@ -42,11 +43,13 @@ namespace GhorgBackup
             AutoHandDpi = false;
 
             BuildSelectItems();
+            cbBackupMode.CheckedChanged += cbBackupMode_CheckedChanged;
             ApplySettings(SettingsStore.Load());
             _uiTimer.Interval = 150;
             _uiTimer.Tick += UiTimer_Tick;
             _uiTimer.Start();
             UpdateScopeUi();
+            UpdateExportOptionState();
             UpdateOutputHint();
             Shown += MainForm_Shown;
             foreach (Control control in flowOptions.Controls)
@@ -177,6 +180,7 @@ namespace GhorgBackup
             numConcurrency.Value = concurrency;
 
             cbBackupMode.Checked = s.BackupMode;
+            cbExportSource.Checked = s.ExportSource;
             cbPreserveDir.Checked = s.PreserveDir;
             cbCloneWiki.Checked = s.CloneWiki;
             cbFetchLfs.Checked = s.FetchLfs;
@@ -206,6 +210,7 @@ namespace GhorgBackup
                 Protocol = string.Equals(selectProtocol.SelectedValue as string, "ssh", StringComparison.OrdinalIgnoreCase) ? "ssh" : "https",
                 Concurrency = (int)Math.Clamp(numConcurrency.Value, 1, 50),
                 BackupMode = cbBackupMode.Checked,
+                ExportSource = cbExportSource.Checked,
                 PreserveDir = cbPreserveDir.Checked,
                 CloneWiki = cbCloneWiki.Checked,
                 FetchLfs = cbFetchLfs.Checked,
@@ -313,6 +318,20 @@ namespace GhorgBackup
             }
         }
 
+        private void cbBackupMode_CheckedChanged(object sender, AntdUI.BoolEventArgs e)
+        {
+            UpdateExportOptionState();
+            UpdateOutputHint();
+        }
+
+        /// <summary>
+        /// “同时导出源码副本”只对镜像备份有意义；非镜像模式本身就是带文件的工作副本。
+        /// </summary>
+        private void UpdateExportOptionState()
+        {
+            cbExportSource.Enabled = cbBackupMode.Checked;
+        }
+
         private void UpdateOutputHint()
         {
             string dir = inputBackupDir.Text.Trim();
@@ -326,7 +345,17 @@ namespace GhorgBackup
             {
                 var scopeOnly = new AppSettings { Scope = ParseScope(selectScope.SelectedValue), TargetPath = inputTargetPath.Text.Trim() };
                 string sub = GhorgService.GetOutputSubdir(scopeOnly);
-                lblTargetHint.Text = "输出目录：" + Path.Combine(dir, sub) + "（镜像仓库位于其下，按组/子组/项目分层）";
+                string text = "输出目录：" + Path.Combine(dir, sub);
+                if (cbBackupMode.Checked && cbExportSource.Checked)
+                {
+                    text += "；源码副本：" + Path.Combine(dir, "_sources", sub);
+                }
+                else
+                {
+                    text += "（镜像仓库位于其下，按组/子组/项目分层）";
+                }
+
+                lblTargetHint.Text = text;
             }
             catch
             {
@@ -570,6 +599,8 @@ namespace GhorgBackup
                 _commits = -1;
             }
 
+            _phase = "";
+
             _pendingLog.Enqueue("");
             _pendingLog.Enqueue("[" + DateTime.Now.ToString("HH:mm:ss") + "] 开始执行：" + GhorgService.BuildDisplayCommand(settings, "ghorg-run.yaml"));
             _pendingLog.Enqueue("[" + DateTime.Now.ToString("HH:mm:ss") + "] 输出目录：" + Path.Combine(settings.BackupDir, GhorgService.GetOutputSubdir(settings)));
@@ -602,11 +633,56 @@ namespace GhorgBackup
                         progressRun.Value = 1f;
                     }
 
-                    lblStatus.Text = BuildResultText("完成", stopwatch.Elapsed);
-                    _pendingLog.Enqueue("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + lblStatus.Text);
+                    string baseText = BuildResultText("完成", stopwatch.Elapsed);
+                    lblStatus.Text = baseText;
+                    _pendingLog.Enqueue("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + baseText);
+
                     if (settings.DryRun)
                     {
                         AntdUI.Message.success(this, "预览完成（未写入任何文件）");
+                    }
+                    else if (settings.BackupMode && settings.ExportSource)
+                    {
+                        _pendingLog.Enqueue("[" + DateTime.Now.ToString("HH:mm:ss") + "] 开始导出源码副本：" + GhorgService.GetSourceRoot(settings));
+                        _phase = "导出源码";
+                        lock (_statLock)
+                        {
+                            _total = 0;
+                            _done = 0;
+                        }
+
+                        progressRun.State = AntdUI.TType.Info;
+                        progressRun.Value = 0f;
+                        lblStatus.Text = "正在导出源码副本…";
+
+                        SourceExportSummary export = await _service.ExportSourcesAsync(settings, logFile, OnGhorgLine, OnExportProgress, _cts.Token);
+                        _phase = "";
+
+                        if (export.Total > 0)
+                        {
+                            progressRun.Value = 1f;
+                        }
+
+                        if (_cts != null && _cts.IsCancellationRequested)
+                        {
+                            progressRun.State = AntdUI.TType.Warn;
+                            lblStatus.Text = baseText + "；源码副本已停止（新建 " + export.Cloned + "，更新 " + export.Updated + "）";
+                            _pendingLog.Enqueue("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + lblStatus.Text);
+                        }
+                        else if (export.Failed > 0)
+                        {
+                            progressRun.State = AntdUI.TType.Warn;
+                            lblStatus.Text = baseText + "；源码副本 新建 " + export.Cloned + "，更新 " + export.Updated + "，失败 " + export.Failed;
+                            _pendingLog.Enqueue("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + lblStatus.Text);
+                            AntdUI.Message.warn(this, "备份完成，但源码副本有 " + export.Failed + " 个导出失败，详见日志");
+                        }
+                        else
+                        {
+                            progressRun.State = AntdUI.TType.Success;
+                            lblStatus.Text = baseText + "；源码副本 新建 " + export.Cloned + "，更新 " + export.Updated;
+                            _pendingLog.Enqueue("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + lblStatus.Text);
+                            AntdUI.Message.success(this, "备份完成，已导出源码副本");
+                        }
                     }
                     else
                     {
@@ -631,6 +707,7 @@ namespace GhorgBackup
             }
             finally
             {
+                _phase = "";
                 _cts?.Dispose();
                 _cts = null;
                 SetRunning(false);
@@ -784,6 +861,15 @@ namespace GhorgBackup
             }
         }
 
+        private void OnExportProgress(int done, int total)
+        {
+            lock (_statLock)
+            {
+                _total = total;
+                _done = done;
+            }
+        }
+
         private string progressRun_ValueFormatChanged(object sender, AntdUI.FloatEventArgs e)
         {
             int total;
@@ -794,8 +880,14 @@ namespace GhorgBackup
                 done = _done;
             }
 
+            bool exporting = _phase == "导出源码";
             if (total <= 0)
             {
+                if (exporting)
+                {
+                    return "正在导出源码…";
+                }
+
                 return _running ? "正在枚举仓库…" : "等待开始";
             }
 
@@ -805,7 +897,7 @@ namespace GhorgBackup
                 done = total;
             }
 
-            return done + " / " + total + " 项 · " + percent + "%";
+            return (exporting ? "导出源码 " : "") + done + " / " + total + " 项 · " + percent + "%";
         }
 
         #endregion

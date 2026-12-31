@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -399,6 +400,387 @@ namespace GhorgBackup.Services
 
             return result;
         }
+
+        /// <summary>
+        /// 源码副本输出根目录：&lt;备份目录&gt;\_sources\&lt;输出子目录&gt;
+        /// </summary>
+        public static string GetSourceRoot(AppSettings s)
+        {
+            return Path.Combine(s.BackupDir.Trim(), "_sources", GetOutputSubdir(s));
+        }
+
+        private static readonly object ExportLogLock = new object();
+
+        /// <summary>
+        /// 从镜像裸仓库批量导出（或更新）源码工作副本。
+        /// 已存在的副本会 fetch + 重置到默认分支最新提交；不存在则 git clone。
+        /// </summary>
+        public async Task<SourceExportSummary> ExportSourcesAsync(
+            AppSettings s,
+            string logFilePath,
+            Action<string> onLine,
+            Action<int, int> onProgress,
+            CancellationToken cancellationToken)
+        {
+            var summary = new SourceExportSummary();
+            string mirrorRoot = Path.Combine(s.BackupDir.Trim(), GetOutputSubdir(s));
+            string sourceRoot = GetSourceRoot(s);
+
+            void Emit(string msg)
+            {
+                try
+                {
+                    lock (ExportLogLock)
+                    {
+                        File.AppendAllText(logFilePath, msg + Environment.NewLine, new UTF8Encoding(false));
+                    }
+                }
+                catch
+                {
+                    // 日志写入失败不影响导出
+                }
+
+                try
+                {
+                    onLine(msg);
+                }
+                catch
+                {
+                    // ignore
+                }
+            }
+
+            if (!Directory.Exists(mirrorRoot))
+            {
+                Emit("[导出源码] 未找到镜像目录：" + mirrorRoot);
+                return summary;
+            }
+
+            var repos = new List<string>();
+            CollectBareRepos(mirrorRoot, repos);
+            summary.Total = repos.Count;
+            onProgress(0, summary.Total);
+
+            if (repos.Count == 0)
+            {
+                Emit("[导出源码] 镜像目录中没有找到裸仓库：" + mirrorRoot);
+                return summary;
+            }
+
+            Emit("[导出源码] 开始：共 " + repos.Count + " 个仓库 → " + sourceRoot);
+            try
+            {
+                Directory.CreateDirectory(sourceRoot);
+            }
+            catch (Exception ex)
+            {
+                Emit("[导出源码] 无法创建源码目录：" + ex.Message);
+                return summary;
+            }
+
+            int done = 0;
+            int cloned = 0;
+            int updated = 0;
+            int failed = 0;
+            var errors = new List<string>();
+            using (var gate = new SemaphoreSlim(4))
+            {
+                var tasks = new List<Task>();
+                try
+                {
+                    foreach (string repoDir in repos)
+                    {
+                        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        string dir = repoDir;
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            try
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                string rel = Path.GetRelativePath(mirrorRoot, dir);
+                                string dest = Path.Combine(sourceRoot, rel);
+                                bool existed = Directory.Exists(Path.Combine(dest, ".git"));
+                                var outcome = existed
+                                    ? await UpdateWorkCopyAsync(dir, dest, cancellationToken).ConfigureAwait(false)
+                                    : await CloneWorkCopyAsync(dir, dest, cancellationToken).ConfigureAwait(false);
+
+                                if (outcome.ok)
+                                {
+                                    if (existed)
+                                    {
+                                        Interlocked.Increment(ref updated);
+                                    }
+                                    else
+                                    {
+                                        Interlocked.Increment(ref cloned);
+                                    }
+                                }
+                                else
+                                {
+                                    Interlocked.Increment(ref failed);
+                                    string msg = "[导出源码] 失败 " + rel + "：" + FirstLine(outcome.output);
+                                    lock (errors)
+                                    {
+                                        errors.Add(rel + "：" + FirstLine(outcome.output));
+                                    }
+
+                                    Emit(msg);
+                                }
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                // 取消
+                            }
+                            catch (Exception ex)
+                            {
+                                Interlocked.Increment(ref failed);
+                                string rel = Path.GetRelativePath(mirrorRoot, dir);
+                                lock (errors)
+                                {
+                                    errors.Add(rel + "：" + ex.Message);
+                                }
+
+                                Emit("[导出源码] 异常 " + rel + "：" + ex.Message);
+                            }
+                            finally
+                            {
+                                gate.Release();
+                                int d = Interlocked.Increment(ref done);
+                                try
+                                {
+                                    onProgress(d, summary.Total);
+                                }
+                                catch
+                                {
+                                    // ignore
+                                }
+                            }
+                        }, cancellationToken));
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // 取消后等待已启动的任务结束
+                }
+
+                try
+                {
+                    await Task.WhenAll(tasks).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 单个任务异常已在内部处理
+                }
+            }
+
+            summary.Cloned = cloned;
+            summary.Updated = updated;
+            summary.Failed = failed;
+            summary.Errors.AddRange(errors);
+            Emit("[导出源码] 完成：新建 " + cloned + "，更新 " + updated + "，失败 " + failed + " → " + sourceRoot);
+            return summary;
+        }
+
+        private static void CollectBareRepos(string dir, List<string> result)
+        {
+            if (IsBareRepo(dir))
+            {
+                result.Add(dir);
+                return;
+            }
+
+            try
+            {
+                foreach (string sub in Directory.EnumerateDirectories(dir))
+                {
+                    string name = Path.GetFileName(sub);
+                    if (name.StartsWith("_", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        CollectBareRepos(sub, result);
+                    }
+                    catch
+                    {
+                        // 忽略无法访问的目录
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略无法访问的目录
+            }
+        }
+
+        private static bool IsBareRepo(string dir)
+        {
+            return File.Exists(Path.Combine(dir, "HEAD"))
+                && File.Exists(Path.Combine(dir, "config"))
+                && Directory.Exists(Path.Combine(dir, "objects"))
+                && !Directory.Exists(Path.Combine(dir, ".git"));
+        }
+
+        private static string FirstLine(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return "";
+            }
+
+            foreach (string line in text.Split('\n'))
+            {
+                string t = line.Trim();
+                if (t.Length > 0)
+                {
+                    return t;
+                }
+            }
+
+            return "";
+        }
+
+        private static async Task<(bool ok, string output)> CloneWorkCopyAsync(string bare, string dest, CancellationToken ct)
+        {
+            try
+            {
+                if (Directory.Exists(dest))
+                {
+                    Directory.Delete(dest, true);
+                }
+            }
+            catch
+            {
+                // 交由 git 报错
+            }
+
+            string? parent = Path.GetDirectoryName(dest);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+
+            var r = await RunGitAsync(new[] { "clone", "--quiet", "--", bare, dest }, ct).ConfigureAwait(false);
+            return (r.exit == 0, r.output);
+        }
+
+        private static async Task<(bool ok, string output)> UpdateWorkCopyAsync(string bare, string dest, CancellationToken ct)
+        {
+            var setUrl = await RunGitAsync(new[] { "-C", dest, "remote", "set-url", "origin", bare }, ct).ConfigureAwait(false);
+            if (setUrl.exit != 0)
+            {
+                return (false, setUrl.output);
+            }
+
+            var fetch = await RunGitAsync(new[] { "-C", dest, "fetch", "--prune", "--quiet", "origin" }, ct).ConfigureAwait(false);
+            if (fetch.exit != 0)
+            {
+                return (false, fetch.output);
+            }
+
+            string branch = await GetDefaultBranchAsync(bare, ct).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(branch))
+            {
+                return (false, "无法获取默认分支");
+            }
+
+            var checkout = await RunGitAsync(new[] { "-C", dest, "checkout", "-f", "-B", branch, "origin/" + branch }, ct).ConfigureAwait(false);
+            if (checkout.exit != 0)
+            {
+                return (false, checkout.output);
+            }
+
+            await RunGitAsync(new[] { "-C", dest, "clean", "-fd" }, ct).ConfigureAwait(false);
+            return (true, "");
+        }
+
+        private static async Task<string> GetDefaultBranchAsync(string bare, CancellationToken ct)
+        {
+            var r = await RunGitAsync(new[] { "--git-dir", bare, "symbolic-ref", "--short", "HEAD" }, ct).ConfigureAwait(false);
+            return r.exit == 0 ? r.output.Trim() : "";
+        }
+
+        private static async Task<(int exit, string output)> RunGitAsync(IReadOnlyList<string> args, CancellationToken ct)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "git",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            foreach (string a in args)
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            using (var p = new Process { StartInfo = psi })
+            {
+                try
+                {
+                    if (!p.Start())
+                    {
+                        return (-1, "无法启动 git 进程");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    return (-1, "无法启动 git：" + ex.Message);
+                }
+
+                try
+                {
+                    p.StandardInput.Close();
+                }
+                catch
+                {
+                    // ignore
+                }
+
+                Task<string> outTask = p.StandardOutput.ReadToEndAsync();
+                Task<string> errTask = p.StandardError.ReadToEndAsync();
+                try
+                {
+                    await p.WaitForExitAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    try
+                    {
+                        if (!p.HasExited)
+                        {
+                            p.Kill(true);
+                        }
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
+
+                    throw;
+                }
+
+                string o = await outTask.ConfigureAwait(false);
+                string e = await errTask.ConfigureAwait(false);
+                string text = (o + "\n" + e).Trim();
+                return (p.ExitCode, text);
+            }
+        }
+    }
+
+    public sealed class SourceExportSummary
+    {
+        public int Total { get; set; }
+        public int Cloned { get; set; }
+        public int Updated { get; set; }
+        public int Failed { get; set; }
+        public List<string> Errors { get; } = new List<string>();
     }
 
     public sealed class RunResult
